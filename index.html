@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>G6 自定义节点 - 四点锚点连线限制</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: #f5f7fa;
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 20px;
+        }
+
+        .container {
+            background: white;
+            border-radius: 12px;
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.1);
+            overflow: hidden;
+        }
+
+        #mountNode {
+            width: 1000px;
+            height: 600px;
+            background: #fafafa;
+        }
+
+        .info-panel {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            background: rgba(0, 0, 0, 0.75);
+            color: white;
+            padding: 12px 20px;
+            border-radius: 8px;
+            font-size: 13px;
+            backdrop-filter: blur(8px);
+            pointer-events: none;
+            z-index: 100;
+            font-family: monospace;
+        }
+
+        .info-panel h4 {
+            margin-bottom: 8px;
+            font-size: 14px;
+        }
+
+        .info-panel ul {
+            margin-left: 20px;
+        }
+
+        .info-panel li {
+            margin: 4px 0;
+        }
+
+        .status-badge {
+            position: fixed;
+            bottom: 20px;
+            left: 20px;
+            background: #2c3e50;
+            color: #ecf0f1;
+            padding: 8px 16px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-family: monospace;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+    <div class="info-panel">
+        <h4>📌 使用说明</h4>
+        <ul>
+            <li>点击节点四边中点 → 开始连线</li>
+            <li>点击目标节点的边中点 → 完成连线</li>
+            <li>⚠️ 每个节点只能连接一条边</li>
+            <li>已连接节点不可再连接</li>
+            <li>Esc 键取消当前连线</li>
+        </ul>
+    </div>
+    <div class="status-badge" id="statusBadge">
+        ✅ 就绪 | 点击锚点开始连线
+    </div>
+    <div class="container">
+        <div id="mountNode"></div>
+    </div>
+
+    <script src="https://gw.alipayobjects.com/os/lib/antv/g6/4.8.10/dist/g6.min.js"></script>
+    <script>
+        // ========================
+        // 1. 全局状态管理
+        // ========================
+        // 存储每个节点的度数（已连接边数）
+        const nodeDegreeMap = new Map();
+
+        // 连线交互状态
+        let isConnecting = false;
+        let sourceNodeId = null;
+        let sourceAnchorIndex = null;
+        let tempEdge = null; // 临时跟随鼠标的边
+
+        // 节点尺寸配置
+        const NODE_WIDTH = 100;
+        const NODE_HEIGHT = 60;
+        const ANCHOR_RADIUS = 6; // 锚点圆点半径
+
+        // ========================
+        // 2. 辅助函数：更新状态栏
+        // ========================
+        function updateStatus(message, isError = false) {
+            const badge = document.getElementById('statusBadge');
+            if (badge) {
+                badge.innerHTML = message;
+                badge.style.backgroundColor = isError ? '#e74c3c' : '#2c3e50';
+                if (isError) {
+                    setTimeout(() => {
+                        if (document.getElementById('statusBadge')) {
+                            document.getElementById('statusBadge').style.backgroundColor = '#2c3e50';
+                        }
+                    }, 2000);
+                }
+            }
+        }
+
+        // ========================
+        // 2.1 更新节点视觉反馈
+        // ========================
+        function updateNodeVisualFeedback(nodeId) {
+            const nodeItem = graph.findById(nodeId);
+            if (!nodeItem) return;
+            
+            const hasEdge = (nodeDegreeMap.get(nodeId) || 0) > 0;
+            const model = nodeItem.getModel();
+            
+            graph.updateItem(nodeItem, {
+                style: {
+                    fill: hasEdge ? '#f0f0f0' : '#ffffff',
+                    stroke: hasEdge ? '#f39c12' : '#5B8FF9',
+                    lineWidth: hasEdge ? 2.5 : 1.5,
+                    shadowColor: hasEdge ? 'rgba(243, 156, 18, 0.3)' : 'rgba(0, 0, 0, 0.1)',
+                    shadowBlur: hasEdge ? 8 : 4
+                }
+            });
+        }
+
+        // 更新所有节点的视觉反馈
+        function updateAllNodesVisualFeedback() {
+            const nodes = graph.getNodes();
+            nodes.forEach(node => {
+                const nodeId = node.getID();
+                updateNodeVisualFeedback(nodeId);
+            });
+        }
+
+        // ========================
+        // 3. 自定义节点 - 继承自 rect
+        // ========================
+        // 锚点位置：四边中点（相对坐标，0-1范围）
+        // 相对坐标说明：节点中心为(0,0)，范围从 -0.5 到 0.5
+        // 但 G6 anchorPoints 使用相对节点包围盒的比例坐标 (0-1)
+        // 左上角为 (0,0)，右下角为 (1,1)
+        const ANCHOR_POINTS = [
+            [0.5, 0],    // 0: 上边中点
+            [1, 0.5],    // 1: 右边中点
+            [0.5, 1],    // 2: 下边中点
+            [0, 0.5]     // 3: 左边中点
+        ];
+
+        // 注册自定义节点（继承 rect）
+        G6.registerNode('custom-card', {
+            // 绘制节点主体和锚点
+            draw(cfg, group) {
+                const hasEdge = (nodeDegreeMap.get(cfg.id) || 0) > 0;
+                
+                // 1. 绘制矩形主体
+                const keyShape = group.addShape('rect', {
+                    attrs: {
+                        x: -NODE_WIDTH / 2,
+                        y: -NODE_HEIGHT / 2,
+                        width: NODE_WIDTH,
+                        height: NODE_HEIGHT,
+                        radius: 8,
+                        fill: hasEdge ? '#f0f0f0' : '#ffffff',
+                        stroke: hasEdge ? '#f39c12' : '#5B8FF9',
+                        lineWidth: hasEdge ? 2.5 : 1.5,
+                        shadowColor: hasEdge ? 'rgba(243, 156, 18, 0.3)' : 'rgba(0, 0, 0, 0.1)',
+                        shadowBlur: hasEdge ? 8 : 4,
+                        cursor: 'pointer'
+                    },
+                    name: 'rect-body',
+                    draggable: true
+                });
+
+                // 2. 绘制节点标签
+                if (cfg.label) {
+                    group.addShape('text', {
+                        attrs: {
+                            x: 0,
+                            y: 0,
+                            text: cfg.label,
+                            textAlign: 'center',
+                            textBaseline: 'middle',
+                            fontSize: 13,
+                            fill: '#333333',
+                            fontWeight: hasEdge ? '500' : 'normal'
+                        },
+                        name: 'node-label',
+                        draggable: true
+                    });
+                }
+
+                // 3. 绘制四个锚点（作为连线触发按钮）
+                // 锚点位置映射到实际坐标
+                const anchorPositions = [
+                    { x: 0, y: -NODE_HEIGHT / 2 },                    // 上边中点
+                    { x: NODE_WIDTH / 2, y: 0 },                      // 右边中点
+                    { x: 0, y: NODE_HEIGHT / 2 },                     // 下边中点
+                    { x: -NODE_WIDTH / 2, y: 0 }                      // 左边中点
+                ];
+
+                anchorPositions.forEach((pos, idx) => {
+                    const anchorShape = group.addShape('circle', {
+                        attrs: {
+                            x: pos.x,
+                            y: pos.y,
+                            r: ANCHOR_RADIUS,
+                            fill: '#ffffff',
+                            stroke: '#5B8FF9',
+                            lineWidth: 2,
+                            cursor: 'pointer'
+                        },
+                        name: `anchor-${idx}`,
+                        anchorIndex: idx,
+                        draggable: false
+                    });
+                    
+                    // 添加悬停效果
+                    anchorShape.on('mouseenter', () => {
+                        if (!isConnecting) {
+                            anchorShape.attr({
+                                r: ANCHOR_RADIUS + 2,
+                                fill: '#e6f7ff',
+                                stroke: '#1890ff'
+                            });
+                            graph.get('canvas').draw();
+                        } else if (isConnecting && sourceNodeId !== cfg.id) {
+                            // 连线模式下，高亮可连接的目标锚点
+                            const targetHasEdge = (nodeDegreeMap.get(cfg.id) || 0) > 0;
+                            if (!targetHasEdge) {
+                                anchorShape.attr({
+                                    r: ANCHOR_RADIUS + 2,
+                                    fill: '#52c41a',
+                                    stroke: '#389e0d'
+                                });
+                                graph.get('canvas').draw();
+                            }
+                        }
+                    });
+                    
+                    anchorShape.on('mouseleave', () => {
+                        anchorShape.attr({
+                            r: ANCHOR_RADIUS,
+                            fill: '#ffffff',
+                            stroke: '#5B8FF9'
+                        });
+                        graph.get('canvas').draw();
+                    });
+                });
+
+                return keyShape;
+            },
+
+            // 更新节点时重新绘制（保持锚点样式与度数状态同步）
+            update(cfg, node) {
+                const group = node.getContainer();
+                const hasEdge = (nodeDegreeMap.get(cfg.id) || 0) > 0;
+                
+                // 更新矩形样式
+                const rect = group.find(ele => ele.get('name') === 'rect-body');
+                if (rect) {
+                    rect.attr({
+                        fill: hasEdge ? '#f0f0f0' : '#ffffff',
+                        stroke: hasEdge ? '#f39c12' : '#5B8FF9',
+                        lineWidth: hasEdge ? 2.5 : 1.5,
+                        shadowColor: hasEdge ? 'rgba(243, 156, 18, 0.3)' : 'rgba(0, 0, 0, 0.1)'
+                    });
+                }
+                
+                // 更新标签样式
+                const label = group.find(ele => ele.get('name') === 'node-label');
+                if (label) {
+                    label.attr({
+                        fontWeight: hasEdge ? '500' : 'normal'
+                    });
+                }
+            },
+
+            // 获取锚点配置（供边的连接使用）
+            getAnchorPoints() {
+                return ANCHOR_POINTS;
+            }
+        }, 'rect');
+
+        // ========================
+        // 4. 初始化图表数据
+        // ========================
+        const initData = {
+            nodes: [
+                { id: 'node1', label: '节点 A' },
+                { id: 'node2', label: '节点 B' },
+                { id: 'node3', label: '节点 C' },
+                { id: 'node4', label: '节点 D' },
+                { id: 'node5', label: '节点 E' }
+            ],
+            edges: []
+        };
+
+        // ========================
+        // 5. 创建 G6 图表实例
+        // ========================
+        const graph = new G6.Graph({
+            container: 'mountNode',
+            width: 1000,
+            height: 600,
+            modes: {
+                default: [
+                    'drag-canvas',
+                    'zoom-canvas',
+                    'drag-node'
+                ]
+            },
+            defaultNode: {
+                type: 'custom-card',
+                size: [NODE_WIDTH, NODE_HEIGHT]
+            },
+            defaultEdge: {
+                type: 'polyline',
+                style: {
+                    stroke: '#1890ff',
+                    lineWidth: 2,
+                    endArrow: {
+                        path: G6.Arrow.triangle(8, 10, 0),
+                        fill: '#1890ff'
+                    },
+                    radius: 10
+                },
+                // 固定边连接到指定的锚点
+                sourceAnchor: 0,
+                targetAnchor: 0
+            },
+            // 节点全局样式
+            nodeStateStyles: {
+                hover: {
+                    shadowBlur: 12,
+                    shadowColor: 'rgba(91, 143, 249, 0.5)'
+                }
+            }
+        });
+
+        // ========================
+        // 6. 辅助函数：节点度数管理
+        // ========================
+        function getNodeDegree(nodeId) {
+            return nodeDegreeMap.get(nodeId) || 0;
+        }
+
+        function setNodeDegree(nodeId, degree) {
+            nodeDegreeMap.set(nodeId, degree);
+            updateNodeVisualFeedback(nodeId);
+        }
+
+        function incrementNodeDegree(nodeId) {
+            const current = getNodeDegree(nodeId);
+            setNodeDegree(nodeId, current + 1);
+        }
+
+        function decrementNodeDegree(nodeId) {
+            const current = getNodeDegree(nodeId);
+            setNodeDegree(nodeId, Math.max(0, current - 1));
+        }
+
+        // 从现有边初始化节点度数
+        function initNodeDegreesFromEdges(edges) {
+            nodeDegreeMap.clear();
+            edges.forEach(edge => {
+                incrementNodeDegree(edge.source);
+                incrementNodeDegree(edge.target);
+            });
+        }
+
+        // 检查节点是否可以连接（度数 < 1）
+        function canNodeConnect(nodeId) {
+            return getNodeDegree(nodeId) === 0;
+        }
+
+        // ========================
+        // 7. 临时边管理（跟随鼠标）
+        // ========================
+        function updateTempEdge(mouseX, mouseY) {
+            if (!isConnecting || !sourceNodeId) return;
+            
+            const sourceNode = graph.findById(sourceNodeId);
+            if (!sourceNode) return;
+            
+            const sourceModel = sourceNode.getModel();
+            const sourcePos = { x: sourceModel.x, y: sourceModel.y };
+            
+            // 计算源锚点位置
+            let sourceAnchorPos = { x: sourcePos.x, y: sourcePos.y };
+            const anchorOffsetX = NODE_WIDTH / 2;
+            const anchorOffsetY = NODE_HEIGHT / 2;
+            
+            switch(sourceAnchorIndex) {
+                case 0: sourceAnchorPos = { x: sourcePos.x, y: sourcePos.y - anchorOffsetY }; break;
+                case 1: sourceAnchorPos = { x: sourcePos.x + anchorOffsetX, y: sourcePos.y }; break;
+                case 2: sourceAnchorPos = { x: sourcePos.x, y: sourcePos.y + anchorOffsetY }; break;
+                case 3: sourceAnchorPos = { x: sourcePos.x - anchorOffsetX, y: sourcePos.y }; break;
+                default: break;
+            }
+            
+            if (tempEdge) {
+                graph.removeItem(tempEdge);
+            }
+            
+            tempEdge = graph.addItem('edge', {
+                id: 'temp-edge',
+                source: sourceNodeId,
+                target: { x: mouseX, y: mouseY },
+                style: {
+                    stroke: '#52c41a',
+                    lineWidth: 2,
+                    lineDash: [5, 5],
+                    endArrow: {
+                        path: G6.Arrow.triangle(8, 10, 0),
+                        fill: '#52c41a'
+                    }
+                }
+            });
+        }
+
+        function removeTempEdge() {
+            if (tempEdge) {
+                graph.removeItem(tempEdge);
+                tempEdge = null;
+            }
+        }
+
+        // 重置连线状态
+        function resetConnectionState() {
+            isConnecting = false;
+            sourceNodeId = null;
+            sourceAnchorIndex = null;
+            removeTempEdge();
+            updateStatus('✅ 就绪 | 点击锚点开始连线');
+        }
+
+        // 执行连线
+        function createEdge(targetNodeId, targetAnchorIndex) {
+            if (!sourceNodeId || !isConnecting) {
+                resetConnectionState();
+                return false;
+            }
+            
+            // 不能自连
+            if (sourceNodeId === targetNodeId) {
+                updateStatus('⚠️ 不能连接到自己', true);
+                resetConnectionState();
+                return false;
+            }
+            
+            // 检查源节点是否还可连接
+            if (!canNodeConnect(sourceNodeId)) {
+                updateStatus(`❌ 节点 ${sourceNodeId} 已连接过，不能再连`, true);
+                resetConnectionState();
+                return false;
+            }
+            
+            // 检查目标节点是否还可连接
+            if (!canNodeConnect(targetNodeId)) {
+                updateStatus(`❌ 节点 ${targetNodeId} 已连接过，不能再连`, true);
+                resetConnectionState();
+                return false;
+            }
+            
+            // 检查是否已存在边
+            const edges = graph.getEdges();
+            const edgeExists = edges.some(edge => {
+                const model = edge.getModel();
+                return (model.source === sourceNodeId && model.target === targetNodeId) ||
+                       (model.source === targetNodeId && model.target === sourceNodeId);
+            });
+            
+            if (edgeExists) {
+                updateStatus('⚠️ 这两个节点之间已经存在连线了', true);
+                resetConnectionState();
+                return false;
+            }
+            
+            // 创建新边
+            const newEdgeId = `edge-${sourceNodeId}-${targetNodeId}-${Date.now()}`;
+            graph.addItem('edge', {
+                id: newEdgeId,
+                source: sourceNodeId,
+                target: targetNodeId,
+                sourceAnchor: sourceAnchorIndex,
+                targetAnchor: targetAnchorIndex,
+                style: {
+                    stroke: '#1890ff',
+                    lineWidth: 2,
+                    endArrow: {
+                        path: G6.Arrow.triangle(8, 10, 0),
+                        fill: '#1890ff'
+                    }
+                }
+            });
+            
+            // 更新度数
+            incrementNodeDegree(sourceNodeId);
+            incrementNodeDegree(targetNodeId);
+            
+            updateStatus(`✅ 成功连线 ${sourceNodeId} ↔ ${targetNodeId}`);
+            resetConnectionState();
+            
+            // 刷新画布
+            graph.refresh();
+            
+            return true;
+        }
+
+        // ========================
+        // 8. 事件监听
+        // ========================
+        
+        // 监听节点上的图形点击事件
+        graph.on('node:click', (ev) => {
+            const shape = ev.shape;
+            const node = ev.item;
+            if (!node) return;
+            
+            const nodeId = node.getModel().id;
+            const shapeName = shape.get('name');
+            
+            // 检查点击的是否为锚点
+            if (shapeName && shapeName.startsWith('anchor-')) {
+                const anchorIndex = parseInt(shapeName.split('-')[1]);
+                
+                // 如果当前不在连线模式，则开始连线
+                if (!isConnecting) {
+                    // 检查源节点是否还可连接
+                    if (!canNodeConnect(nodeId)) {
+                        updateStatus(`❌ 节点 ${nodeId} 已经连接过了，不能再作为连线起点`, true);
+                        return;
+                    }
+                    
+                    isConnecting = true;
+                    sourceNodeId = nodeId;
+                    sourceAnchorIndex = anchorIndex;
+                    updateStatus(`🔗 连线中... 从 ${nodeId} 锚点${anchorIndex} 拖拽到目标节点`);
+                } 
+                // 已在连线模式，且点击的是另一个节点的锚点
+                else if (sourceNodeId !== nodeId) {
+                    createEdge(nodeId, anchorIndex);
+                }
+            }
+        });
+        
+        // 鼠标移动时更新临时边（提供视觉反馈）
+        graph.on('mousemove', (ev) => {
+            if (!isConnecting) return;
+            
+            const canvas = graph.get('canvas');
+            const point = canvas.getPointByClient(ev.clientX, ev.clientY);
+            if (point) {
+                updateTempEdge(point.x, point.y);
+            }
+        });
+        
+        // ESC 键取消连线
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && isConnecting) {
+                resetConnectionState();
+                updateStatus('连线已取消');
+            }
+        });
+        
+        // 点击画布空白处取消连线
+        graph.on('canvas:click', () => {
+            if (isConnecting) {
+                resetConnectionState();
+                updateStatus('连线已取消');
+            }
+        });
+
+        // ========================
+        // 9. 渲染图表并初始化数据
+        // ========================
+        graph.data(initData);
+        graph.render();
+        
+        // 初始化节点度数
+        initNodeDegreesFromEdges([]);
+        
+        // 更新所有节点视觉反馈
+        updateAllNodesVisualFeedback();
+        
+        // 自适应画布
+        graph.fitView(20);
+        
+        console.log('G6 图表初始化完成，自定义节点已注册');
+    </script>
+</body>
+</html>
